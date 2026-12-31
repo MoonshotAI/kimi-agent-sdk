@@ -580,26 +580,34 @@ func (c *Codec) WriteRequest(r *rpc.Request, x any) error {
 }
 
 func (c *Codec) ReadResponseHeader(r *rpc.Response) error {
-	var ok bool
-	select {
-	case c.thisres, ok = <-c.inress:
-		if !ok {
+	for {
+		var ok bool
+		select {
+		case c.thisres, ok = <-c.inress:
+			if !ok {
+				return c.loadOrFallbackErr(io.EOF)
+			}
+		case <-c.donectx.Done():
 			return c.loadOrFallbackErr(io.EOF)
 		}
-	case <-c.donectx.Done():
-		return c.loadOrFallbackErr(io.EOF)
+		id := c.thisres.GetID()
+		c.clilock.Lock()
+		seq, pending := c.clireqids[id]
+		if !pending {
+			// An unknown or duplicate ID must not resolve to sequence zero,
+			// which belongs to the first call made by net/rpc.
+			c.clilock.Unlock()
+			continue
+		}
+		*r = rpc.Response{ServiceMethod: c.reqmeth[id], Seq: seq}
+		delete(c.reqmeth, id)
+		delete(c.clireqids, id)
+		c.clilock.Unlock()
+		if len(c.thisres.GetError()) > 0 {
+			r.Error = string(c.thisres.GetError())
+		}
+		return nil
 	}
-	id := c.thisres.GetID()
-	c.clilock.Lock()
-	r.ServiceMethod = c.reqmeth[id]
-	r.Seq = c.clireqids[id]
-	delete(c.reqmeth, id)
-	delete(c.clireqids, id)
-	c.clilock.Unlock()
-	if len(c.thisres.GetError()) > 0 {
-		r.Error = string(c.thisres.GetError())
-	}
-	return nil
 }
 
 func (c *Codec) ReadResponseBody(x any) error {
