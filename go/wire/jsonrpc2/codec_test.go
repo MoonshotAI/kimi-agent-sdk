@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/text/cases"
@@ -579,6 +580,64 @@ func TestCodec_ShutdownTimeout_CustomValue(t *testing.T) {
 	if elapsed > 200*time.Millisecond {
 		t.Fatalf("Close took too long: %v, expected < 200ms with custom timeout", elapsed)
 	}
+}
+
+func TestCodec_ShutdownTimeout_WithPendingRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		const timeout = 75 * time.Millisecond
+		codec := NewCodec(conn, ShutdownTimeout(timeout))
+
+		// The peer reads both requests but never answers either one.
+		dec := json.NewDecoder(peer)
+		for seq := range uint64(2) {
+			if err := codec.WriteRequest(&rpc.Request{Seq: seq, ServiceMethod: "Transport.Prompt"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			var sent Payload
+			if err := dec.Decode(&sent); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := time.Now()
+		if err := codec.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := time.Since(start); got != timeout {
+			t.Fatalf("Close took %v with pending requests, want %v", got, timeout)
+		}
+	})
+}
+
+func TestCodec_ShutdownReturnsWhenNotificationFinishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		codec := NewCodec(conn, ShutdownTimeout(time.Second))
+		if err := json.NewEncoder(peer).Encode(Payload{Version: JSONRPC2Version, Method: "event"}); err != nil {
+			t.Fatal(err)
+		}
+		var req rpc.Request
+		if err := codec.ReadRequestHeader(&req); err != nil {
+			t.Fatal(err)
+		}
+		// Completing a notification removes its pending entry without a wire reply.
+		const work = 25 * time.Millisecond
+		go func() {
+			time.Sleep(work)
+			if err := codec.WriteResponse(&rpc.Response{Seq: req.Seq}, nil); err != nil {
+				t.Error(err)
+			}
+		}()
+		start := time.Now()
+		if err := codec.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := time.Since(start); got < work || got >= time.Second {
+			t.Fatalf("Close took %v, want to wait for the notification but not the timeout", got)
+		}
+	})
 }
 
 func TestCodec_ShutdownTimeout_DefaultValue(t *testing.T) {

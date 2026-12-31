@@ -665,17 +665,15 @@ func (c *Codec) Close() error {
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	// Recheck draining requests without sleeping past the shutdown deadline.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 gracefulshutdown:
-	for {
+	for c.PendingRequests() > 0 {
 		select {
 		case <-timer.C:
 			break gracefulshutdown
-		default:
-			pending := c.PendingRequests()
-			if pending == 0 {
-				break gracefulshutdown
-			}
-			time.Sleep(time.Duration(pending) * time.Second)
+		case <-ticker.C:
 		}
 	}
 	c.rxcloseonce.Do(func() {
