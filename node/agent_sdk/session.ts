@@ -72,6 +72,7 @@ class TurnImpl implements Turn {
   private resolveResult: (result: RunResult) => void;
   private rejectResult: (error: Error) => void;
   private interrupted = false;
+  private activeClient: ProtocolClient | null = null;
 
   constructor(
     private getClient: () => Promise<ProtocolClient>,
@@ -93,14 +94,14 @@ class TurnImpl implements Turn {
 
   async *[Symbol.asyncIterator](): AsyncIterator<StreamEvent, RunResult, undefined> {
     try {
-      let result: RunResult | undefined;
+      let result: RunResult = { status: "cancelled" };
       let content: string | ContentPart[] | undefined;
       while (!this.interrupted && (content = this.getNextPending()) !== undefined) {
         result = yield* this.processOne(content);
       }
       this.onComplete();
-      this.resolveResult(result!);
-      return result!;
+      this.resolveResult(result);
+      return result;
     } catch (err) {
       this.onComplete();
       this.rejectResult(err as Error);
@@ -110,17 +111,27 @@ class TurnImpl implements Turn {
 
   private async *processOne(content: string | ContentPart[]): AsyncGenerator<StreamEvent, RunResult, undefined> {
     const client = await this.getClient();
-    const stream = client.sendPrompt(content);
-    for await (const event of stream.events) {
-      yield event;
+    // Startup or a configuration change may have yielded to interrupt().
+    if (this.interrupted) {
+      return { status: "cancelled" };
     }
-    return await stream.result;
+
+    const stream = client.sendPrompt(content);
+    this.activeClient = client;
+    try {
+      for await (const event of stream.events) {
+        yield event;
+      }
+      return await stream.result;
+    } finally {
+      this.activeClient = null;
+    }
   }
 
   async interrupt(): Promise<void> {
     this.interrupted = true;
     this.clearPending();
-    const client = this.getCurrentClient();
+    const client = this.activeClient;
     if (client?.isRunning) {
       return client.sendCancel();
     }

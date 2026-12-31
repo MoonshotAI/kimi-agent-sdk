@@ -876,6 +876,48 @@ describe("Turn.interrupt()", () => {
     mockStart.mockResolvedValue(defaultInitializeResult);
   });
 
+  it("finishes as cancelled when interrupted before iteration", async () => {
+    const session = createSession({ workDir: "/project" });
+    const turn = session.prompt("Never send");
+
+    await turn.interrupt();
+
+    expect(await turn[Symbol.asyncIterator]().next()).toEqual({ done: true, value: { status: "cancelled" } });
+    expect(await turn.result).toEqual({ status: "cancelled" });
+    expect(session.state).toBe("idle");
+    expect(mockStart).not.toHaveBeenCalled();
+  });
+
+  it("does not send a prompt interrupted while the client is starting", async () => {
+    const session = createSession({ workDir: "/project" });
+    let finishStart!: (result: typeof defaultInitializeResult) => void;
+    const started = new Promise<typeof defaultInitializeResult>((resolve) => {
+      finishStart = resolve;
+    });
+    mockStart.mockReturnValueOnce(started);
+    mockSendPrompt.mockReturnValue(createMockPromptStream([], { status: "finished" }));
+
+    const turn = session.prompt("Never send");
+    session.prompt("Queued");
+    const next = turn[Symbol.asyncIterator]().next();
+    expect(mockStart).toHaveBeenCalledOnce();
+
+    await turn.interrupt();
+    finishStart(defaultInitializeResult);
+
+    expect(await next).toEqual({ done: true, value: { status: "cancelled" } });
+    expect(await turn.result).toEqual({ status: "cancelled" });
+    expect(mockSendCancel).not.toHaveBeenCalled();
+    expect(mockSendPrompt).not.toHaveBeenCalled();
+    expect(session.state).toBe("idle");
+
+    const followUp = session.prompt("Follow-up");
+    await followUp[Symbol.asyncIterator]().next();
+    expect(await followUp.result).toEqual({ status: "finished" });
+    expect(mockSendPrompt).toHaveBeenCalledOnce();
+    expect(mockSendPrompt).toHaveBeenCalledWith("Follow-up");
+  });
+
   it("calls sendCancel on client", async () => {
     const session = createSession({ workDir: "/project" });
 
