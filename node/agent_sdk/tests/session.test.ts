@@ -46,14 +46,22 @@ function createMockPromptStream(events: StreamEvent[], result: RunResult) {
 }
 
 function createMockPromptStreamWithDelay(events: StreamEvent[], result: RunResult, delayMs = 10) {
+  let finish!: (result: RunResult) => void;
+  const pendingResult = new Promise<RunResult>((resolve) => {
+    finish = resolve;
+  });
   return {
     events: (async function* () {
-      for (const event of events) {
-        await new Promise((r) => setTimeout(r, delayMs));
-        yield event;
+      try {
+        for (const event of events) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          yield event;
+        }
+      } finally {
+        finish(result);
       }
     })(),
-    result: Promise.resolve(result),
+    result: pendingResult,
   };
 }
 
@@ -916,6 +924,50 @@ describe("Turn.interrupt()", () => {
     expect(await followUp.result).toEqual({ status: "finished" });
     expect(mockSendPrompt).toHaveBeenCalledOnce();
     expect(mockSendPrompt).toHaveBeenCalledWith("Follow-up");
+  });
+
+  it("does not cancel a completed prompt while consuming buffered events", async () => {
+    const session = createSession({ workDir: "/project" });
+    const event: StreamEvent = { type: "ContentPart", payload: { type: "text", text: "Buffered" } };
+    mockSendPrompt.mockReturnValue(createMockPromptStream([event, event], { status: "finished" }));
+
+    const turn = session.prompt("Hello");
+    const iterator = turn[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toEqual(event);
+    await turn.interrupt();
+
+    expect(mockSendCancel).not.toHaveBeenCalled();
+    expect((await iterator.next()).value).toEqual(event);
+    expect((await iterator.next()).done).toBe(true);
+    expect(await turn.result).toEqual({ status: "finished" });
+    expect(session.state).toBe("idle");
+  });
+
+  it("settles an interrupted turn when the consumer breaks out of the loop", async () => {
+    const session = createSession({ workDir: "/project" });
+    const event: StreamEvent = { type: "ContentPart", payload: { type: "text", text: "Partial" } };
+    let finish!: (result: RunResult) => void;
+    const result = new Promise<RunResult>((resolve) => {
+      finish = resolve;
+    });
+    mockSendPrompt.mockReturnValueOnce({ events: [event], result });
+    mockSendCancel.mockImplementationOnce(async () => {
+      finish({ status: "cancelled", steps: 2 });
+    });
+
+    const turn = session.prompt("Hello");
+    for await (const _ of turn) {
+      await turn.interrupt();
+      break;
+    }
+
+    expect(mockSendCancel).toHaveBeenCalledOnce();
+    expect(session.state).toBe("idle");
+    expect(await turn.result).toEqual({ status: "cancelled", steps: 2 });
+    mockSendPrompt.mockReturnValueOnce(createMockPromptStream([], { status: "finished" }));
+    const followUp = session.prompt("Follow-up");
+    await followUp[Symbol.asyncIterator]().next();
+    expect(await followUp.result).toEqual({ status: "finished" });
   });
 
   it("calls sendCancel on client", async () => {

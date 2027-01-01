@@ -99,14 +99,18 @@ class TurnImpl implements Turn {
       while (!this.interrupted && (content = this.getNextPending()) !== undefined) {
         result = yield* this.processOne(content);
       }
-      this.onComplete();
-      this.resolveResult(result);
+      this.complete(result);
       return result;
     } catch (err) {
       this.onComplete();
       this.rejectResult(err as Error);
       throw err;
     }
+  }
+
+  private complete(result: RunResult): void {
+    this.onComplete();
+    this.resolveResult(result);
   }
 
   private async *processOne(content: string | ContentPart[]): AsyncGenerator<StreamEvent, RunResult, undefined> {
@@ -118,14 +122,29 @@ class TurnImpl implements Turn {
 
     const stream = client.sendPrompt(content);
     this.activeClient = client;
+    // The CLI may finish while the consumer is still reading buffered events.
+    const clearClient = () => {
+      this.activeClient = null;
+    };
+    stream.result.then(clearClient, clearClient);
+
+    let closedEarly = true;
     try {
       for await (const event of stream.events) {
         yield event;
       }
-      return await stream.result;
+      closedEarly = false;
+    } catch (err) {
+      // Leave failures to the outer iterator, which rejects turn.result.
+      closedEarly = false;
+      throw err;
     } finally {
-      this.activeClient = null;
+      // A break after interrupt() skips the normal completion path in the outer iterator.
+      if (this.interrupted && closedEarly) {
+        this.complete(await stream.result);
+      }
     }
+    return await stream.result;
   }
 
   async interrupt(): Promise<void> {
